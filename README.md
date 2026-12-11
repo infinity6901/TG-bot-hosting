@@ -4,9 +4,11 @@ An Android companion APK which executes imported CPython bots in a separate pack
 
 ## Security model
 
-This separates bot scripts from the host app's private files and Android permissions. Bots **share one CPython process, companion UID, workspace visibility, and network callback**. A running bot can inspect other bots' runtime memory and workspace data. Run only mutually trusted scripts together. This project does not provide per-bot sandboxing.
+This separates bot scripts from the host app's private files and Android permissions. Each running bot gets its own CPython interpreter in one of four private companion processes (`:bot0` to `:bot3`), so a crash, hang or memory blow-up in one bot does not take down the others. At most **four Python bots run at once**.
 
-The companion declares no Android permissions, disables cleartext traffic, and exposes its Binder service only behind the host app's signature permission. HTTPS requests are brokered by the host, bounded, and do not follow redirects.
+The processes **share one UID**, so this is fault isolation, not security isolation: a hostile script can still read other bots' workspace files. Run only scripts you trust together. Per-bot sandboxing would need a separate UID per bot.
+
+The companion declares no Android permissions, disables cleartext traffic, and exposes its Binder services only behind the host app's signature permission. HTTPS requests and Telegram Bot API calls (`bot_runtime.telegram`) are brokered by the host, so the bot token stays in the scheduler app. Requests are bounded and do not follow redirects.
 
 ## Build
 
