@@ -124,8 +124,7 @@ class _EnvProxy(object):
     def clear(self):
         overlay = self._overlay()
         if overlay is not None:
-            for key in list(overlay):
-                del overlay[key]
+            overlay.clear()
         else:
             self._base.clear()
 
