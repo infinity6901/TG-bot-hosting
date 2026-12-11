@@ -23,13 +23,12 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew
       - name: Compile and assemble runtime APKs
-        run: ./gradlew --write-verification-metadata sha256 :bot-runtime-api:compileDebugAidl :bot-runtime-api:compileDebugJavaWithJavac :bot-runtime:assembleDebug :bot-runtime:assembleRelease --stacktrace
+        run: ./gradlew :bot-runtime-api:compileDebugAidl :bot-runtime-api:compileDebugJavaWithJavac :bot-runtime:assembleDebug :bot-runtime:assembleRelease --stacktrace
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tg-bot-hosting-runtime-apks
           path: |
             bot-runtime/build/outputs/apk/debug/*.apk
             bot-runtime/build/outputs/apk/release/*.apk
-            gradle/verification-metadata.xml
           if-no-files-found: error
 
