@@ -631,6 +631,7 @@ def _execute_bot_source(script_path, script_source, stop_event):
             _log("WARN", "Script finished; no long-running loop kept the bot alive.")
     except SystemExit:
         _log("INFO", "Script stopped (SystemExit).")
+        raise
     except BaseException:
         _log("ERROR", traceback.format_exc())
         raise
