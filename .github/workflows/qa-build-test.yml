@@ -1,47 +1,118 @@
 name: QA - Build, Test & Release
 
-# QA pipeline for the TG bot-hosting runtime companion:
-#   plan          Resolves versionName from gradle.properties
-#   verify        Gate 1: dependency verification, Python unit tests,
-#                 debug + release (R8) compile, APK signature verification
-#   build-release Signed release APK (R8 minify + shrink) via repo secrets
-#   report        Builds qa-report.md + failure-report.md, posts to Job Summary
-#   release       Optional GitHub Release with the signed release APK (workflow_dispatch -> publish_release)
+# Multi-stage QA & Release pipeline for the TG Bot Hosting runtime companion:
+#   plan           Resolves version, release tag, and run flags
+#   verify         Stage 1 / Gate 1: dependencies, Kotlin+Java+AIDL compile, warnings,
+#                                    resources, merged manifest check (no permissions,
+#                                    signature-protected Binder service), debug APK +
+#                                    apksigner verify, JUnit unit tests, Android Lint,
+#                                    Python host tests
+#   build-release  Release APK (R8 minify + shrink) signed via repo secrets + signature verify
+#   report         Builds qa-report.md + failure-report.md, posts to Job Summary + uploads artifacts
+#   release        Optional GitHub Release with the signed release APK + qa-report.md
+#
+# NOTE: a release built without the secrets below is signed with the debug key (file name contains
+#       DEBUGKEY). It can NOT be updated over a properly signed release (and vice versa); never
+#       distribute it.
+#
+# Signing secrets (optional for CI, REQUIRED for publish_release=true):
+#   SIGNING_KEY (or SIGN_KEY): base64-encoded keystore (.jks/.keystore)
+#   ALIAS:                     keystore key alias
+#   KEY_PASSWORD:              key password
+#   KEY_STORE_PASSWORD:        keystore password
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
+      build_release:
+        description: 'Also build the Release (R8) APK'
+        type: boolean
+        default: true
+      strict_lint:
+        description: 'Fail the run when Android Lint reports errors'
+        type: boolean
+        default: false
       publish_release:
-        description: 'Create a GitHub Release with the signed release APK'
-        required: false
-        default: 'false'
+        description: 'Publish a GitHub Release with the APK (needs signing secrets)'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag (empty = tg-bot-hosting-v<version>-<short sha>)'
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark the GitHub Release as a pre-release'
+        type: boolean
+        default: false
+  push:
+    branches: [ 'main', 'master' ]
+  pull_request:
+    branches: [ 'main', 'master' ]
+
+permissions:
+  contents: read
+
+# Only supersede runs of the same pull request; never cancel a push/release run mid-flight.
+concurrency:
+  group: qa-build-test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
     name: Plan
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version_name: ${{ steps.plan.outputs.version_name }}
+      build_release: ${{ steps.plan.outputs.build_release }}
+      strict_lint: ${{ steps.plan.outputs.strict_lint }}
+      publish: ${{ steps.plan.outputs.publish }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - id: plan
+      - uses: actions/checkout@v4
+
+      - name: Decide what to run
+        id: plan
+        env:
+          IN_BUILD_RELEASE: ${{ inputs.build_release }}
+          IN_STRICT_LINT: ${{ inputs.strict_lint }}
+          IN_PUBLISH: ${{ inputs.publish_release }}
+          IN_TAG: ${{ inputs.release_tag }}
+          IN_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          VERSION_NAME=$(grep -oP 'botPythonVersion=\K[^\s]+' gradle.properties)
-          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "Plan: version=$VERSION_NAME"
+          BUILD_RELEASE="${IN_BUILD_RELEASE:-true}"
+          STRICT="${IN_STRICT_LINT:-false}"
+          PUBLISH="${IN_PUBLISH:-false}"
+          PRERELEASE="${IN_PRERELEASE:-false}"
+          [ "$PUBLISH" = "true" ] && BUILD_RELEASE=true
+
+          VERSION_NAME=$(cat VERSION 2>/dev/null || echo "0.0.0")
+          TAG="$IN_TAG"
+          [ -z "$TAG" ] && TAG="tg-bot-hosting-v${VERSION_NAME}-$(echo "$GITHUB_SHA" | cut -c1-7)"
+
+          {
+            echo "version_name=$VERSION_NAME"
+            echo "build_release=$BUILD_RELEASE"
+            echo "strict_lint=$STRICT"
+            echo "publish=$PUBLISH"
+            echo "release_tag=$TAG"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: version=$VERSION_NAME release=$BUILD_RELEASE strict_lint=$STRICT publish=$PUBLISH tag=$TAG"
 
   verify:
-    name: Gate 1 - verify
+    name: "Gate 1: build + unit tests + lint"
     needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      apk_built: ${{ steps.collect.outputs.apk_built }}
     env:
       VN: ${{ needs.plan.outputs.version_name }}
+      STRICT_LINT: ${{ needs.plan.outputs.strict_lint }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v4
 
       - name: Set up JDK 17
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -52,7 +123,7 @@ jobs:
       - name: Set up Python 3.13 (Chaquopy buildPython)
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@beb45655ae31314951c106b46303ff0d0bf2898d # v4
@@ -60,53 +131,184 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@5b79aebe8c17afc8a1621622635743afd0966b54 # v4
 
-      - name: Make Gradle wrapper executable
+      - name: Make scripts executable
         run: chmod +x gradlew
 
-      - name: Dependency verification (classpath)
-        run: ./gradlew :bot-runtime:dependencies --configuration classpath --stacktrace
-
-      - name: Python unit tests
-        run: python3 -m unittest discover -s bot-runtime/src/test/python
-
-      - name: Compile debug APKs
-        run: ./gradlew :bot-runtime-api:compileDebugAidl :bot-runtime-api:compileDebugJavaWithJavac :bot-runtime:assembleDebug --stacktrace
-
-      - name: Compile release APKs (R8 minify + shrink)
-        run: ./gradlew :bot-runtime:assembleRelease --stacktrace
-
-      - name: Verify APK signatures
+      - name: Check signing secrets
+        id: signing
+        env:
+          SIGN_KEY: ${{ secrets.SIGNING_KEY || secrets.SIGN_KEY }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
         run: |
-          for apk in bot-runtime/build/outputs/apk/debug/*.apk bot-runtime/build/outputs/apk/release/*.apk; do
-            [ -f "$apk" ] || continue
-            echo "Verifying $apk"
-            "$ANDROID_SDK_ROOT/build-tools"/apksigner verify --verbose --print-certs "$apk"
-          done
+          if [ -n "$SIGN_KEY" ] && [ -n "$ALIAS" ] && [ -n "$KEY_PASSWORD" ] && [ -n "$KEY_STORE_PASSWORD" ]; then
+            printf '%s' "$SIGN_KEY" | tr -d '[:space:]' | base64 -d > "${{ runner.temp }}/release.keystore"
+            test -s "${{ runner.temp }}/release.keystore"
+            echo "RELEASE_STORE_FILE=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No signing secrets: release builds will use the default debug keystore."
+          fi
 
-      - name: Upload APKs
+      - name: "1.1 Dependency resolution + compile + resources + manifest"
+        env:
+          VN: ${{ needs.plan.outputs.version_name }}
+          STRICT_LINT: ${{ needs.plan.outputs.strict_lint }}
+          RELEASE_STORE_FILE: ${{ env.RELEASE_STORE_FILE }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p ci-logs ci-status compiler-warnings manifests
+          run_check() {
+            local id="$1" desc="$2"; shift 2
+            set +e
+            "$@" > "ci-logs/${id}.log" 2>&1
+            local rc=$?
+            set -e
+            if [ $rc -eq 0 ]; then
+              printf '%s\tPASS\t0\t%s\n' "$id" "$desc" > "ci-status/${id}.tsv"
+            else
+              printf '%s\tFAIL\t%s\t%s\n' "$id" "$rc" "$desc" > "ci-status/${id}.tsv"
+              grep -E '^e: ' "ci-logs/${id}.log" | head -n 40 || true
+              tail -n 60 "ci-logs/${id}.log" || true
+            fi
+          }
+
+          run_check dependencies "Dependency resolution (debug runtime classpaths)"             ./gradlew :bot-runtime-api:dependencies :bot-runtime:dependencies --configuration debugRuntimeClasspath
+          run_check compile "Kotlin + Java + AIDL compilation (debug)" ./gradlew :bot-runtime-api:compileDebugAidl :bot-runtime-api:compileDebugJavaWithJavac :bot-runtime:compileDebugKotlin :bot-runtime:compileDebugJavaWithJavac --warning-mode all --stacktrace
+          grep -E '^w: ' ci-logs/compile.log | sort -u > compiler-warnings/compiler-warnings.txt || true
+          run_check resources "Resource processing (debug)" ./gradlew :bot-runtime:processDebugResources --stacktrace
+          run_check manifest "Manifest merge (debug)" ./gradlew :bot-runtime:processDebugMainManifest --stacktrace
+
+          MM=$(find bot-runtime/build -path '*merged_manifest*' -name AndroidManifest.xml 2>/dev/null | grep -i debug | head -n1 || true)
+          if [ -n "$MM" ]; then cp "$MM" manifests/AndroidManifest.merged.xml; fi
+          export MM
+          run_check manifest-content "Merged companion manifest declares no permissions and protects its service" python3 - <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          path = os.environ.get("MM", "") or "manifests/AndroidManifest.merged.xml"
+          if not os.path.exists(path):
+              print("Merged manifest was not produced"); sys.exit(1)
+          root = ET.parse(path).getroot()
+          ns = "{http://schemas.android.com/apk/res/android}"
+          permissions = [n.get(ns + "name") for n in root if n.tag.endswith("uses-permission") or n.tag.endswith("uses-permission-sdk-23")]
+          # Process-per-bot slot pool: PythonRuntimeService0..N, each in its own :botN process.
+          services = [n for n in root.iter("service") if n.get(ns + "name", "").startswith("com.infinity.dailygroupmessenger.runtime.PythonRuntimeService")]
+          if permissions:
+              print("Companion permissions are not empty:", permissions); sys.exit(1)
+          if not services:
+              print("No PythonRuntimeService slot services found in merged manifest"); sys.exit(1)
+          bad = [s.get(ns + "name") for s in services
+                 if s.get(ns + "exported") != "true" or s.get(ns + "permission") != "com.infinity.dailygroupmessenger.permission.BOT_RUNTIME"]
+          if bad:
+              print("Slot services not exported behind the signature permission:", bad); sys.exit(1)
+          print("Verified permission-free companion and signature-protected slot Binder services.")
+          PY
+
+          run_check debug-apk "Assemble Python runtime debug APK" ./gradlew :bot-runtime:assembleDebug --stacktrace
+          run_check unit-tests "Unit tests (testDebugUnitTest)" ./gradlew :bot-runtime:testDebugUnitTest --stacktrace
+          run_check lint "Android Lint (lintDebug)" ./gradlew :bot-runtime:lintDebug --stacktrace
+          if [ -d bot-runtime/src/test/python ]; then
+            run_check python-tests "Python bot host tests" python3 -m unittest discover -s bot-runtime/src/test/python
+          else
+            printf 'python-tests\tPASS\t0\tNo Python test sources present\n' > ci-status/python-tests.tsv
+          fi
+
+      - name: Collect + verify debug APK
+        id: collect
+        env:
+          RELEASE_STORE_FILE: ${{ env.RELEASE_STORE_FILE }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          mkdir -p out ci-status ci-logs
+          RUNTIME_APK=$(find bot-runtime/build/outputs/apk/debug -name "*.apk" | head -n1)
+          if [ -n "$RUNTIME_APK" ]; then
+            cp "$RUNTIME_APK" "out/tg-bot-hosting-runtime-debug-$VN.apk"
+            if bash .github/scripts/verify-apk.sh "out/tg-bot-hosting-runtime-debug-$VN.apk" > ci-logs/runtime-apk-verify.log 2>&1; then
+              echo "apk_built=true" >> "$GITHUB_OUTPUT"
+              printf 'apk-verify\tPASS\t0\tPython runtime debug APK verified\n' > ci-status/apk-verify.tsv
+            else
+              echo "apk_built=false" >> "$GITHUB_OUTPUT"
+              printf 'apk-verify\tFAIL\t1\tPython runtime debug APK signature verification failed\n' > ci-status/apk-verify.tsv
+              cat ci-logs/runtime-apk-verify.log || true
+            fi
+          else
+            echo "apk_built=false" >> "$GITHUB_OUTPUT"
+            printf 'apk-verify\tFAIL\t1\tPython runtime companion APK was not produced\n' > ci-status/apk-verify.tsv
+          fi
+
+      - name: Upload unit test reports
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: tg-bot-hosting-apks-${{ env.VN }}
+          name: unit-test-reports
           path: |
-            bot-runtime/build/outputs/apk/debug/*.apk
-            bot-runtime/build/outputs/apk/release/*.apk
-        if: ${{ always() }}
+            bot-runtime/build/test-results/testDebugUnitTest/**
+            bot-runtime/build/reports/tests/**
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload lint reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lint-reports
+          path: bot-runtime/build/reports/lint-results*
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-logs
+          path: |
+            ci-logs/
+            ci-status/
+            compiler-warnings/
+            manifests/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload debug APK
+        if: ${{ !cancelled() && steps.collect.outputs.apk_built == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tg-bot-hosting-runtime-debug-apk-${{ needs.plan.outputs.version_name }}
+          path: out/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Enforce Gate 1
+        if: ${{ !cancelled() }}
+        run: |
+          FAIL=0
+          for f in ci-status/*.tsv; do
+            IFS=$'\t' read -r id status rc desc < "$f"
+            [ "$status" = "FAIL" ] || continue
+            if [ "$id" = "lint" ] && [ "$STRICT_LINT" != "true" ]; then
+              echo "::warning title=Lint reported issues::$desc (not failing: strict_lint=false)"
+              continue
+            fi
+            echo "::error title=Gate 1 failed::$id - $desc"
+            FAIL=1
+          done
+          exit $FAIL
 
   build-release:
-    name: Build release (R8 + signed)
-    needs: verify
-    if: github.ref == 'refs/heads/main'
+    name: Release APK (R8 + Signed)
+    needs: plan
+    if: needs.plan.outputs.build_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       VN: ${{ needs.plan.outputs.version_name }}
-      RELEASE_STORE_FILE: ${{ runner.temp }}/release.keystore
-      RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
-      RELEASE_KEY_ALIAS: ${{ secrets.ALIAS }}
-      RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-      SIGNING_KEY_B64: ${{ secrets.SIGNING_KEY }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v4
 
       - name: Set up JDK 17
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -117,7 +319,7 @@ jobs:
       - name: Set up Python 3.13 (Chaquopy buildPython)
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Validate Gradle wrapper
         uses: gradle/actions/wrapper-validation@beb45655ae31314951c106b46303ff0d0bf2898d # v4
@@ -125,77 +327,177 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@5b79aebe8c17afc8a1621622635743afd0966b54 # v4
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x gradlew
-
-      - name: Decode signing keystore
+      - name: Check signing secrets
+        id: signing
+        env:
+          SIGN_KEY: ${{ secrets.SIGNING_KEY || secrets.SIGN_KEY }}
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          PUBLISH: ${{ needs.plan.outputs.publish }}
         run: |
-          printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$RELEASE_STORE_FILE"
-          chmod 600 "$RELEASE_STORE_FILE"
+          if [ -n "$SIGN_KEY" ] && [ -n "$ALIAS" ] && [ -n "$KEY_PASSWORD" ] && [ -n "$KEY_STORE_PASSWORD" ]; then
+            printf '%s' "$SIGN_KEY" | tr -d '[:space:]' | base64 -d > "${{ runner.temp }}/release.keystore"
+            test -s "${{ runner.temp }}/release.keystore"
+            echo "RELEASE_STORE_FILE=${{ runner.temp }}/release.keystore" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            if [ "$PUBLISH" = "true" ]; then
+              echo "::error::Publishing needs signing secrets (SIGNING_KEY or SIGN_KEY, ALIAS, KEY_PASSWORD, KEY_STORE_PASSWORD)."
+              exit 1
+            fi
+            echo "::warning::No signing secrets: release APK will be signed with the default debug keystore."
+          fi
 
-      - name: Assemble + sign release APK
-        run: ./gradlew :bot-runtime:assembleRelease --stacktrace
-
-      - name: Verify signed release APK
+      - name: Build & verify Release APK
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
-          APK=$(find bot-runtime/build/outputs/apk/release -name "*.apk" | head -n1)
-          [ -n "$APK" ] || { echo "No release APK produced"; exit 1; }
-          "$ANDROID_SDK_ROOT/build-tools"/apksigner verify --verbose --print-certs "$APK"
+          chmod +x gradlew .github/scripts/*.sh
+          mkdir -p ci-logs ci-status out release-extras
+          if ./gradlew :bot-runtime:assembleRelease --stacktrace > ci-logs/release-apk.log 2>&1; then
+            printf 'release-apk\tPASS\t0\tAssemble Python runtime Release APK\n' > ci-status/release-apk.tsv
+          else
+            printf 'release-apk\tFAIL\t1\tAssemble Release APK failed\n' > ci-status/release-apk.tsv
+            tail -n 60 ci-logs/release-apk.log || true
+          fi
+
+          RUNTIME_APK=$(find bot-runtime/build/outputs/apk/release -name "*.apk" | head -n1)
+          if [ -z "$RUNTIME_APK" ]; then
+            printf 'release-apk-verify\tFAIL\t1\tRelease APK was not produced\n' > ci-status/release-apk-verify.tsv
+          elif [ "$SIGNED" = "true" ]; then
+            cp "$RUNTIME_APK" "out/tg-bot-hosting-runtime-release-$VN.apk"
+            if bash .github/scripts/verify-apk.sh "out/tg-bot-hosting-runtime-release-$VN.apk" > ci-logs/release-apk-verify.log 2>&1; then
+              printf 'release-apk-verify\tPASS\t0\tPython runtime Release APK signature verified\n' > ci-status/release-apk-verify.tsv
+            else
+              printf 'release-apk-verify\tFAIL\t1\tRelease APK signature verification failed\n' > ci-status/release-apk-verify.tsv
+              cat ci-logs/release-apk-verify.log || true
+            fi
+          else
+            cp "$RUNTIME_APK" "out/tg-bot-hosting-runtime-release-DEBUGKEY-$VN.apk"
+            printf 'release-apk-verify\tNOT_RUN\t0\tSigned with debug keystore (no signing secrets)\n' > ci-status/release-apk-verify.tsv
+          fi
+          find bot-runtime/build/outputs/mapping -type f -exec cp {} release-extras/ \; 2>/dev/null || true
 
       - name: Upload release APK
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: tg-bot-hosting-release-${{ env.VN }}
-          path: bot-runtime/build/outputs/apk/release/*.apk
+          name: tg-bot-hosting-runtime-release-apk-${{ needs.plan.outputs.version_name }}
+          path: out/*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload release build logs (+ R8 mapping)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-build-logs
+          path: |
+            ci-logs/
+            ci-status/
+            release-extras/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fail if release build failed
+        if: ${{ !cancelled() }}
+        run: |
+          FAIL=0
+          for f in ci-status/*.tsv; do
+            IFS=$'\t' read -r id status rc desc < "$f"
+            [ "$status" = "FAIL" ] && { echo "::error::$id - $desc"; FAIL=1; }
+          done
+          exit $FAIL
 
   report:
     name: QA + failure report
     needs: [plan, verify, build-release]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    if: always()
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Download APK artifacts
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: out
-      - name: Build QA report
+          path: artifacts
+
+      - name: Build reports
+        env:
+          VERSION_NAME: ${{ needs.plan.outputs.version_name }}
+          STRICT_LINT: ${{ needs.plan.outputs.strict_lint }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
-          {
-            echo "# QA Report - TG Bot Hosting"
-            echo ""
-            echo "Version: ${{ needs.plan.outputs.version_name }}"
-            echo "Ref: ${{ github.ref }}"
-            echo "SHA: ${{ github.sha }}"
-            echo ""
-            echo "## Jobs"
-            echo "- plan: ${{ needs.plan.result }}"
-            echo "- verify: ${{ needs.verify.result }}"
-            echo "- build-release: ${{ needs.build-release.result }}"
-          } > qa-report.md
-          echo "qa-report.md written"
-      - name: Post to Job Summary
-        run: cat qa-report.md >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          python3 .github/scripts/qa_report.py artifacts report-out || true
+          mkdir -p qa-report failure-report
+          if [ -f report-out/qa-report.md ]; then cp report-out/qa-report.md qa-report/; fi
+          if [ -f report-out/failure-report.md ]; then cp report-out/failure-report.md failure-report/; fi
+          { cat qa-report/qa-report.md 2>/dev/null; echo; echo '---'; echo; cat failure-report/failure-report.md 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload QA report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: qa-report
-          path: qa-report.md
+          path: qa-report/
+          retention-days: 90
+
+      - name: Upload failure report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: failure-report
+          path: failure-report/
+          retention-days: 90
 
   release:
     name: Publish GitHub Release
-    needs: [plan, build-release]
+    needs: [plan, verify, build-release, report]
+    if: >-
+      ${{ !cancelled()
+          && needs.plan.outputs.publish == 'true'
+          && needs.verify.result == 'success'
+          && needs.build-release.result == 'success' }}
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true'
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@v4
+
+      - name: Download APK and QA report
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: tg-bot-hosting-release-${{ needs.plan.outputs.version_name }}
-          path: out
-      - name: Create release
+          pattern: '{tg-bot-hosting-runtime-release-apk-*,qa-report}'
+          merge-multiple: true
+          path: release-files
+
+      - name: Write release notes
+        env:
+          VN: ${{ needs.plan.outputs.version_name }}
+          SHA: ${{ github.sha }}
         run: |
-          APK=$(find out -name "*.apk" | head -n1)
-          echo "Release APK: $APK"
-          # gh release create "tg-bot-hosting-v${{ needs.plan.outputs.version_name }}" "$APK" \
-          #   --title "TG Bot Hosting v${{ needs.plan.outputs.version_name }}" \
-          #   --notes "Signed release APK (R8 minified). See qa-report.md."
-          echo "Release step is a placeholder - uncomment the gh release create line above to publish."
+          {
+            echo "TG Bot Hosting runtime companion **$VN** from \`${SHA::7}\`."
+            echo
+            sed -n '/^## Release-readiness gates/,/^Release rule/p' release-files/qa-report.md | sed '$d'
+          } > release-notes.md
+          ls -la release-files
+
+      - name: Create release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.plan.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: TG Bot Hosting runtime companion v${{ needs.plan.outputs.version_name }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          prerelease: ${{ needs.plan.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            release-files/*.apk
+            release-files/qa-report.md
