@@ -30,6 +30,7 @@ class PythonRuntimeService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runs = ConcurrentHashMap<String, IBotRuntimeEvents>()
     private val deleteWhenStopped = ConcurrentHashMap.newKeySet<String>()
+    private val stopRequested = ConcurrentHashMap.newKeySet<String>()
 
     private val binder = object : IBotRuntimeService.Stub() {
         override fun startBot(
@@ -78,6 +79,7 @@ class PythonRuntimeService : Service() {
                     error = t.message ?: t.javaClass.simpleName
                     runCatching { events.onLog("ERROR", error.orEmpty().take(MAX_ERROR_CHARS)) }
                 } finally {
+                    if (stopRequested.remove(botId)) confirmThreadsGone(botId, events)
                     runs.remove(botId, events)
                     if (deleteWhenStopped.remove(botId)) (workspace ?: workspaceDir(botId)).deleteRecursively()
                     runCatching { events.onFinished(error?.take(MAX_ERROR_CHARS)) }
@@ -88,6 +90,7 @@ class PythonRuntimeService : Service() {
 
         override fun stopBot(botId: String) {
             if (!runs.containsKey(botId)) return
+            stopRequested += botId
             scope.launch {
                 repeat(STOP_SIGNAL_RETRIES) {
                     if (!runs.containsKey(botId)) return@launch
@@ -146,7 +149,31 @@ class PythonRuntimeService : Service() {
     }
 
     private fun ensurePythonStarted() {
-        if (!Python.isStarted()) Python.start(AndroidPlatform(applicationContext))
+        // Bots start on parallel IO threads; Python.start() must run exactly once.
+        synchronized(PYTHON_START_LOCK) {
+            if (!Python.isStarted()) Python.start(AndroidPlatform(applicationContext))
+        }
+    }
+
+    /**
+     * After a stop request, wait until every thread of the bot (not just its run thread) is gone, so
+     * the host's STOPPED state is honest. Logs a warning when threads survive the timeout.
+     */
+    private suspend fun confirmThreadsGone(botId: String, events: IBotRuntimeEvents) {
+        if (!Python.isStarted()) return
+        val deadline = System.nanoTime() + THREAD_CONFIRM_MS * 1_000_000L
+        while (true) {
+            val live = runCatching {
+                Python.getInstance().getModule("bot_host").callAttr("live_thread_count", botId).toInt()
+            }.getOrDefault(0)
+            if (live == 0) return
+            if (System.nanoTime() >= deadline) {
+                val message = "$live thread(s) of this bot are still running after stop"
+                runCatching { events.onLog("WARN", message) }
+                return
+            }
+            delay(THREAD_CONFIRM_POLL_MS)
+        }
     }
 
     private fun prepareWorkspace(botId: String, scriptSource: String, archive: ParcelFileDescriptor): File {
@@ -288,6 +315,9 @@ class PythonRuntimeService : Service() {
         const val MAX_ARCHIVE_ENTRIES = 4_096
         const val STOP_SIGNAL_RETRIES = 50
         const val STOP_SIGNAL_INTERVAL_MS = 100L
+        const val THREAD_CONFIRM_MS = 7_000L
+        const val THREAD_CONFIRM_POLL_MS = 100L
+        val PYTHON_START_LOCK = Any()
         const val ACTION_DELETE_BOT = "com.infinity.dailygroupmessenger.botruntime.DELETE_BOT"
         const val EXTRA_BOT_ID = "bot_id"
         val BOT_ID = Regex("[A-Za-z0-9_-]{1,128}")
