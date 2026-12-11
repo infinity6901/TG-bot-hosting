@@ -14,8 +14,9 @@ Usage from a user script::
 Environment variables provided per bot: ``BOT_ID``, ``BOT_NAME``, ``BOT_WORK_DIR``,
 ``BOT_DATA_DIR`` and ``BOT_EXTRA_DIR`` paths, and every key from the bot's ``.env`` file.
 ``BOT_DATA_DIR`` and ``BOT_EXTRA_DIR`` point into the companion app's private workspace, so normal
-Python file and SQLite APIs work there. Use ``http_request`` for network access: the companion has
-no Internet permission and requests are brokered by the scheduler app.
+Python file and SQLite APIs work there. Use ``bot_runtime.http_request`` for HTTPS access to
+allowed destinations, or ``bot_runtime.telegram`` to call the Telegram Bot API: the host resolves
+the bot token, so the token never travels into the companion process.
 """
 
 import bot_host
@@ -51,6 +52,22 @@ def work_dir():
     return bot_host.work_dir()
 
 
+# Best-effort per-bot disk quota for writes made through this API. Raw ``open()`` calls bypass it
+# (and true per-app quotas are not available to a normal Android app), so this is defense in depth
+# rather than a hard boundary. The companion workspace archive is additionally capped at 32 MiB on
+# import (PythonRuntimeService.MAX_ARCHIVE_BYTES).
+_MAX_BOT_DISK_BYTES = 32 * 1024 * 1024
+_disk_used = {}  # data_dir realpath -> bytes written via write_data / delete_data
+
+
+def _enforce_disk_quota(added: int):
+    root = os.path.realpath(data_dir())
+    used = _disk_used.get(root, 0) + added
+    if used > _MAX_BOT_DISK_BYTES:
+        raise OSError("Bot workspace disk quota exceeded")
+    _disk_used[root] = used
+
+
 def read_data(path, binary=False):
     """Read a file from this bot's persistent runtime workspace.
 
@@ -70,21 +87,43 @@ def write_data(path, content, append=False):
     target = _data_path(path)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     if isinstance(content, str):
-        with open(target, "a" if append else "w", encoding="utf-8") as handle:
+        payload = content.encode("utf-8")
+        mode = "a" if append else "w"
+        kwargs = {"encoding": "utf-8"}
+    else:
+        payload = bytes(content)
+        mode = "ab" if append else "wb"
+        kwargs = {}
+    _enforce_disk_quota(len(payload))
+    if isinstance(content, str):
+        with open(target, mode, **kwargs) as handle:
             handle.write(content)
     else:
-        with open(target, "ab" if append else "wb") as handle:
-            handle.write(bytes(content))
+        with open(target, mode, **kwargs) as handle:
+            handle.write(payload)
 
 
 def delete_data(path):
     """Delete a file or directory from this bot's runtime workspace."""
     target = _data_path(path)
+    freed = 0
     if os.path.isdir(target):
         import shutil
+        for root, _dirs, files in os.walk(target):
+            for name in files:
+                try:
+                    freed += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
         shutil.rmtree(target)
     elif os.path.exists(target):
+        try:
+            freed = os.path.getsize(target)
+        except OSError:
+            pass
         os.remove(target)
+    root = os.path.realpath(data_dir())
+    _disk_used[root] = max(0, _disk_used.get(root, 0) - freed)
 
 
 def _data_path(path):
@@ -114,4 +153,18 @@ def http_request(method, url, headers=None, body=None, timeout=15.0):
         str(method), str(url), headers_json, encoded_body, timeout_ms
     ))
     response["body"] = base64.b64decode(response.get("body", ""))
+    return response
+
+
+def telegram(method, **params):
+    """Call the Telegram Bot API for this bot.
+
+    The scheduler host resolves the bot's token, so the token never travels into the companion
+    process. Returns the decoded JSON response from the Telegram API, e.g.::
+
+        response = bot_runtime.telegram("sendMessage", chat_id="123456789", text="hello")
+        print(response.get("ok"))
+    """
+    params_json = json.dumps(params)
+    response = json.loads(_bridge().telegramCall(str(method), params_json))
     return response

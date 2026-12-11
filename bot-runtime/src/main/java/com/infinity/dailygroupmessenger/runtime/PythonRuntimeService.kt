@@ -25,8 +25,11 @@ import java.util.zip.ZipInputStream
  * CPython runs in this companion APK's Android UID, separate from the scheduler app's UID.
  * This package deliberately declares no Android permissions. The only access back to the host is
  * the per-run Binder capability passed to [startBot].
+ *
+ * Subclasses ([PythonRuntimeService0] … [PythonRuntimeService3]) run the same code in their own
+ * private Android process so each hosted bot gets a dedicated CPython interpreter.
  */
-class PythonRuntimeService : Service() {
+open class PythonRuntimeService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val runs = ConcurrentHashMap<String, IBotRuntimeEvents>()
     private val deleteWhenStopped = ConcurrentHashMap.newKeySet<String>()
@@ -50,6 +53,9 @@ class PythonRuntimeService : Service() {
                 }
                 require(envJson.toByteArray(Charsets.UTF_8).size <= MAX_ENV_BYTES) {
                     "Bot environment exceeds the ${MAX_ENV_BYTES / 1024} KiB runtime limit"
+                }
+                check(runs.isEmpty() || runs.containsKey(botId)) {
+                    "Runtime slot already occupied by another bot"
                 }
                 check(runs.putIfAbsent(botId, events) == null) { "Bot $botId already has a Python run" }
             } catch (t: Throwable) {
