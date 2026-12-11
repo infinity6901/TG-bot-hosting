@@ -194,12 +194,17 @@ jobs:
           root = ET.parse(path).getroot()
           ns = "{http://schemas.android.com/apk/res/android}"
           permissions = [n.get(ns + "name") for n in root if n.tag.endswith("uses-permission") or n.tag.endswith("uses-permission-sdk-23")]
-          services = [n for n in root.iter("service") if n.get(ns + "name", "").endswith("PythonRuntimeService")]
+          # Process-per-bot slot pool: PythonRuntimeService0..N, each in its own :botN process.
+          services = [n for n in root.iter("service") if n.get(ns + "name", "").startswith("com.infinity.dailygroupmessenger.runtime.PythonRuntimeService")]
           if permissions:
               print("Companion permissions are not empty:", permissions); sys.exit(1)
-          if len(services) != 1 or services[0].get(ns + "exported") != "true" or services[0].get(ns + "permission") != "com.infinity.dailygroupmessenger.permission.BOT_RUNTIME":
-              print("Runtime service must be exported behind the host's signature permission"); sys.exit(1)
-          print("Verified permission-free companion and signature-protected Binder service.")
+          if not services:
+              print("No PythonRuntimeService slot services found in merged manifest"); sys.exit(1)
+          bad = [s.get(ns + "name") for s in services
+                 if s.get(ns + "exported") != "true" or s.get(ns + "permission") != "com.infinity.dailygroupmessenger.permission.BOT_RUNTIME"]
+          if bad:
+              print("Slot services not exported behind the signature permission:", bad); sys.exit(1)
+          print("Verified permission-free companion and signature-protected slot Binder services.")
           PY
 
           run_check debug-apk "Assemble Python runtime debug APK" ./gradlew :bot-runtime:assembleDebug --stacktrace
