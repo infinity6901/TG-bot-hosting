@@ -3,8 +3,33 @@
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
         android:label="@string/app_name">
+        <!--
+        Process-per-bot slot pool. Chaquopy runs one CPython interpreter per process, so each slot
+        service runs in its own private Android process (":bot0" .. ":bot3"). The host leases a free
+        slot per bot; a slot runs exactly one bot at a time. All slots are protected by the host's
+        signature permission, so only the scheduler app can bind to them.
+
+        Each slot needs a distinct component name so the host can address a specific process;
+        therefore each slot is its own thin subclass of PythonRuntimeService.
+        -->
         <service
-            android:name="com.infinity.dailygroupmessenger.runtime.PythonRuntimeService"
+            android:name="com.infinity.dailygroupmessenger.runtime.PythonRuntimeService0"
+            android:process=":bot0"
+            android:exported="true"
+            android:permission="com.infinity.dailygroupmessenger.permission.BOT_RUNTIME" />
+        <service
+            android:name="com.infinity.dailygroupmessenger.runtime.PythonRuntimeService1"
+            android:process=":bot1"
+            android:exported="true"
+            android:permission="com.infinity.dailygroupmessenger.permission.BOT_RUNTIME" />
+        <service
+            android:name="com.infinity.dailygroupmessenger.runtime.PythonRuntimeService2"
+            android:process=":bot2"
+            android:exported="true"
+            android:permission="com.infinity.dailygroupmessenger.permission.BOT_RUNTIME" />
+        <service
+            android:name="com.infinity.dailygroupmessenger.runtime.PythonRuntimeService3"
+            android:process=":bot3"
             android:exported="true"
             android:permission="com.infinity.dailygroupmessenger.permission.BOT_RUNTIME" />
     </application>
