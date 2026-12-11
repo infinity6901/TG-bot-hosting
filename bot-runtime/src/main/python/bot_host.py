@@ -632,9 +632,27 @@ def _execute_bot_source(script_path, script_source, stop_event):
     except SystemExit:
         _log("INFO", "Script stopped (SystemExit).")
         raise
-    except BaseException:
+    except BaseException as exc:
         _log("ERROR", traceback.format_exc())
+        hint = missing_module_hint(exc)
+        if hint:
+            _log("ERROR", hint)
         raise
+
+
+def missing_module_hint(exc):
+    """Plain-language explanation for a missing import, or None for any other error."""
+    if not isinstance(exc, ModuleNotFoundError):
+        return None
+    name = (getattr(exc, "name", None) or "").split(".")[0]
+    if not name:
+        return None
+    return (
+        "Module '%s' is not available: bots run on the app's built-in Python, which has only the "
+        "standard library and the modules bundled with the app (pip packages cannot be installed). "
+        "Use bot_runtime.http_request / bot_runtime.telegram, or put a pure-Python file next to the script "
+        "as a helper module." % name
+    )
 
 
 def _leave_bot_context(bot_id, current, entry, stop_event, previous):
