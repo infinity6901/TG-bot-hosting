@@ -10,4 +10,6 @@ interface IBotRuntimeService {
                   in ParcelFileDescriptor workspaceArchive,
                   IBotHostBridge hostBridge, IBotRuntimeEvents events);
     void stopBot(String botId);
+    /** Added after the first release: hosts should treat a missing method as version 0. */
+    int runtimeApiVersion();
 }

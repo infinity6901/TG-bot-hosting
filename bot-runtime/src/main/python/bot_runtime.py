@@ -52,20 +52,40 @@ def work_dir():
     return bot_host.work_dir()
 
 
-# Best-effort per-bot disk quota for writes made through this API. Raw ``open()`` calls bypass it
-# (and true per-app quotas are not available to a normal Android app), so this is defense in depth
-# rather than a hard boundary. The companion workspace archive is additionally capped at 32 MiB on
-# import (PythonRuntimeService.MAX_ARCHIVE_BYTES).
+# Best-effort per-bot disk quota for writes made through this API. It compares the bytes actually
+# present in the data directory (so rewriting one file does not accumulate). Raw ``open()`` calls
+# bypass it (and true per-app quotas are not available to a normal Android app), so this is
+# defense in depth rather than a hard boundary. The companion workspace archive is additionally
+# capped at 32 MiB on import (PythonRuntimeService.MAX_ARCHIVE_BYTES).
 _MAX_BOT_DISK_BYTES = 32 * 1024 * 1024
-_disk_used = {}  # data_dir realpath -> bytes written via write_data / delete_data
+
+# Request bodies cross Binder as base64 text (4/3 the size, 2 bytes per char in a Parcel) and the
+# whole transaction buffer is about 1 MiB, so larger bodies would fail with TransactionTooLarge.
+_MAX_HTTP_BODY_BYTES = 192 * 1024
 
 
-def _enforce_disk_quota(added: int):
+def _tree_size(root):
+    total = 0
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(base, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _enforce_disk_quota(target, added, append):
     root = os.path.realpath(data_dir())
-    used = _disk_used.get(root, 0) + added
-    if used > _MAX_BOT_DISK_BYTES:
+    used = _tree_size(root)
+    replaced = 0
+    if not append:
+        try:
+            replaced = os.lstat(target).st_size
+        except OSError:
+            replaced = 0
+    if used - replaced + added > _MAX_BOT_DISK_BYTES:
         raise OSError("Bot workspace disk quota exceeded")
-    _disk_used[root] = used
 
 
 def read_data(path, binary=False):
@@ -86,44 +106,20 @@ def write_data(path, content, append=False):
     """Write text or bytes to this bot's persistent runtime workspace."""
     target = _data_path(path)
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    if isinstance(content, str):
-        payload = content.encode("utf-8")
-        mode = "a" if append else "w"
-        kwargs = {"encoding": "utf-8"}
-    else:
-        payload = bytes(content)
-        mode = "ab" if append else "wb"
-        kwargs = {}
-    _enforce_disk_quota(len(payload))
-    if isinstance(content, str):
-        with open(target, mode, **kwargs) as handle:
-            handle.write(content)
-    else:
-        with open(target, mode, **kwargs) as handle:
-            handle.write(payload)
+    payload = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    _enforce_disk_quota(target, len(payload), append)
+    with open(target, "ab" if append else "wb") as handle:
+        handle.write(payload)
 
 
 def delete_data(path):
     """Delete a file or directory from this bot's runtime workspace."""
     target = _data_path(path)
-    freed = 0
     if os.path.isdir(target):
         import shutil
-        for root, _dirs, files in os.walk(target):
-            for name in files:
-                try:
-                    freed += os.path.getsize(os.path.join(root, name))
-                except OSError:
-                    pass
         shutil.rmtree(target)
     elif os.path.exists(target):
-        try:
-            freed = os.path.getsize(target)
-        except OSError:
-            pass
         os.remove(target)
-    root = os.path.realpath(data_dir())
-    _disk_used[root] = max(0, _disk_used.get(root, 0) - freed)
 
 
 def _data_path(path):
@@ -143,11 +139,14 @@ def http_request(method, url, headers=None, body=None, timeout=15.0):
     """
     headers_json = json.dumps(headers or {})
     if body is None:
-        encoded_body = ""
+        raw_body = b""
     elif isinstance(body, str):
-        encoded_body = base64.b64encode(body.encode("utf-8")).decode("ascii")
+        raw_body = body.encode("utf-8")
     else:
-        encoded_body = base64.b64encode(bytes(body)).decode("ascii")
+        raw_body = bytes(body)
+    if len(raw_body) > _MAX_HTTP_BODY_BYTES:
+        raise ValueError("HTTP request body exceeds %d KiB" % (_MAX_HTTP_BODY_BYTES // 1024))
+    encoded_body = base64.b64encode(raw_body).decode("ascii") if raw_body else ""
     timeout_ms = int(max(1.0, min(float(timeout), 60.0)) * 1000)
     response = json.loads(_bridge().httpRequest(
         str(method), str(url), headers_json, encoded_body, timeout_ms

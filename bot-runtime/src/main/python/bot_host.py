@@ -15,6 +15,7 @@ User scripts are executed with ``__name__ == "__main__"`` so both plain top-leve
 """
 
 import builtins
+import collections.abc
 import json
 import os
 import socket
@@ -46,14 +47,24 @@ DEFAULT_SOCKET_TIMEOUT_SEC = 35.0
 # Environment isolation
 # --------------------------------------------------------------------------------------------
 
-class _EnvProxy(object):
-    """dict-like ``os.environ`` view with a per-thread overlay."""
+class _EnvProxy(collections.abc.MutableMapping):
+    """``os.environ`` replacement with a per-thread overlay.
+
+    Threads started by a bot inherit that bot's overlay (copied into ``thread._bot_env`` when the
+    thread is created), so ``os.getenv`` behaves the same in helper threads as on the run thread.
+    """
 
     def __init__(self, base):
         self._base = base
 
     def _overlay(self):
-        return getattr(_tls, "env_overlay", None)
+        overlay = getattr(_tls, "env_overlay", None)
+        if overlay is not None:
+            return overlay
+        thread = threading.current_thread()
+        if getattr(thread, "_bot_id", None) is not None:
+            return getattr(thread, "_bot_env", None)
+        return None
 
     def _effective(self):
         overlay = self._overlay()
@@ -131,6 +142,24 @@ class _EnvProxy(object):
     def copy(self):
         return dict(self._effective())
 
+    def __or__(self, other):
+        if not isinstance(other, collections.abc.Mapping):
+            return NotImplemented
+        merged = self.copy()
+        merged.update(other)
+        return merged
+
+    def __ror__(self, other):
+        if not isinstance(other, collections.abc.Mapping):
+            return NotImplemented
+        merged = dict(other)
+        merged.update(self._effective())
+        return merged
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
 
 # --------------------------------------------------------------------------------------------
 # Thread-aware stdout / stderr
@@ -144,7 +173,7 @@ class _StreamProxy(object):
         self._level = level
 
     def _sink(self):
-        return getattr(_tls, "sink", None)
+        return _current_sink()
 
     def _buffer(self):
         buf = getattr(_tls, "stream_buffers", None)
@@ -269,8 +298,16 @@ def _should_stop():
     return bool(event is not None and event.is_set())
 
 
-def _log(level, text):
+def _current_sink():
+    """The in-app log sink of the current bot: run thread first, then threads it spawned."""
     sink = getattr(_tls, "sink", None)
+    if sink is not None:
+        return sink
+    return getattr(threading.current_thread(), "_bot_sink", None)
+
+
+def _log(level, text):
+    sink = _current_sink()
     line = str(text)
     if sink is not None:
         try:
@@ -348,6 +385,7 @@ def _install_thread_hook():
             self._bot_host_bridge = getattr(_tls, "host_bridge", None) or getattr(
                 parent, "_bot_host_bridge", None
             )
+            self._bot_sink = getattr(_tls, "sink", None) or getattr(parent, "_bot_sink", None)
         except Exception:
             self._bot_id = None
 
@@ -525,12 +563,83 @@ def run_bot(bot_id, script_path, env_json, work_dir_arg, data_dir_arg, extra_dir
     _install_thread_hook()
     current = threading.current_thread()
     entry, stop_event = _register_bot_run(bot_id, sink)
+    entry["dirs"] = [path for path in (extra_dir, work_dir_arg) if path]
     previous = _enter_bot_context(current, bot_id, env, sink, stop_event, entry, host_bridge,
                                   extra_dir, work_dir_arg)
+    me = threading.get_ident()
     try:
         _execute_bot_source(script_path, script_source, stop_event)
+        # A normal interpreter stays alive until its non-daemon threads finish; do the same instead
+        # of reporting the bot as finished while its worker threads keep running.
+        _wait_for_children(bot_id, stop_event, me)
+        if not stop_event.is_set():
+            _log("WARN", "Script finished; no long-running loop kept the bot alive.")
     finally:
-        _leave_bot_context(bot_id, current, entry, stop_event, previous)
+        try:
+            _reap_leftovers(bot_id, stop_event, sink, me)
+        finally:
+            _leave_bot_context(bot_id, current, entry, stop_event, previous)
+
+
+def _nondaemon_children(bot_id, exclude_ident):
+    dummy = getattr(threading, "_DummyThread", ())
+    children = []
+    for thread in threading.enumerate():
+        if isinstance(thread, dummy) or getattr(thread, "_bot_id", None) != bot_id:
+            continue
+        try:
+            if thread.daemon or thread.ident == exclude_ident or not thread.is_alive():
+                continue
+        except Exception:
+            continue
+        children.append(thread)
+    return children
+
+
+def _wait_for_children(bot_id, stop_event, me):
+    """Blocks until the bot's non-daemon threads are done (or a stop is requested)."""
+    announced = False
+    while not stop_event.is_set():
+        children = _nondaemon_children(bot_id, me)
+        if not children:
+            return
+        if not announced:
+            _log("INFO", "Main script finished; waiting for %d non-daemon thread(s)." % len(children))
+            announced = True
+        children[0].join(0.2)
+
+
+def _reap_leftovers(bot_id, stop_event, sink, me):
+    """Ends every thread the bot left behind so a finished run never leaves orphans running."""
+    if not _live_idents(bot_id, me):
+        return
+    stop_event.set()
+    _shutdown_bot(bot_id, min(_stop_delay(), 1.0), sink, me)
+
+
+def _forget_bot_imports(dirs):
+    """Drops helper modules and sys.path entries that belong to a finished bot's own directories."""
+    roots = []
+    for path in dirs:
+        try:
+            roots.append(os.path.realpath(path) + os.sep)
+        except Exception:
+            pass
+    if not roots:
+        return
+    for name, module in list(sys.modules.items()):
+        try:
+            module_file = getattr(module, "__file__", None)
+            if not module_file:
+                continue
+            real = os.path.realpath(module_file)
+        except Exception:
+            continue
+        if any(real.startswith(root) for root in roots):
+            sys.modules.pop(name, None)
+    for path in dirs:
+        while path in sys.path:
+            sys.path.remove(path)
 
 
 def _bot_environment(bot_id, env_json, work_dir, data_dir, extra_dir):
@@ -627,8 +736,6 @@ def _execute_bot_source(script_path, script_source, stop_event):
             exec(compile(source, script_path, "exec"), globals_dict)
         finally:
             globals_dict.pop("__builtins__", None)
-        if not stop_event.is_set():
-            _log("WARN", "Script finished; no long-running loop kept the bot alive.")
     except SystemExit:
         _log("INFO", "Script stopped (SystemExit).")
         raise
@@ -662,9 +769,11 @@ def _leave_bot_context(bot_id, current, entry, stop_event, previous):
         current._bot_id = previous["thread_tag"]
         current._bot_env = {}
         current._bot_host_bridge = None
+        current._bot_sink = None
     except Exception:
         pass
-    # Keep shared sys.path entries: another concurrent bot may still need helper modules.
+    # sys.path / sys.modules entries of this bot's own directories are dropped below, once no
+    # other run of the same bot is alive.
     try:
         sys.stdout.flush()
         sys.stderr.flush()
@@ -685,6 +794,9 @@ def _leave_bot_context(bot_id, current, entry, stop_event, previous):
                 pass
             if not runs:
                 _bots.pop(bot_id, None)
+        still_running = bool(_bots.get(bot_id))
+    if not still_running:
+        _forget_bot_imports(entry.get("dirs") or ())
     # Do not remove a stop event installed by a newer run of this bot.
     if builtins._BOT_STOP_EVENTS.get(bot_id) is stop_event and not _live_idents(bot_id):
         builtins._BOT_STOP_EVENTS.pop(bot_id, None)

@@ -18,8 +18,8 @@ Requires JDK 17, Android SDK platform 35, and Python 3.13 for Chaquopy:
 ./gradlew :bot-runtime:assembleDebug :bot-runtime:assembleRelease
 ```
 
-The companion APK is at `bot-runtime/build/outputs/apk/`. Install it together with a host APK signed by the same key. Release signing reads `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD`.
+The companion APK is at `bot-runtime/build/outputs/apk/`. Its `versionName` comes from the `VERSION` file and its `versionCode` is derived from it (`major*10000 + minor*100 + patch`). Install it together with a host APK signed by the same key. Release signing reads `RELEASE_STORE_FILE`, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, and `RELEASE_KEY_PASSWORD`.
 
 ## Host integration
 
-The `bot-runtime-api` Android library contains the AIDL interfaces used by the host. Declare the signature permission `com.infinity.dailygroupmessenger.permission.BOT_RUNTIME`, query package `com.infinity.dailygroupmessenger.botruntime`, and bind to `com.infinity.dailygroupmessenger.runtime.PythonRuntimeService`. The runtime setup and bot-facing APIs are documented in [ISOLATED_PYTHON_RUNTIME.md](docs/ISOLATED_PYTHON_RUNTIME.md).
+The `bot-runtime-api` Android library contains the AIDL interfaces used by the host. Declare the signature permission `com.infinity.dailygroupmessenger.permission.BOT_RUNTIME`, query package `com.infinity.dailygroupmessenger.botruntime`, and bind to one of the slot services `com.infinity.dailygroupmessenger.runtime.PythonRuntimeService0` to `PythonRuntimeService3` (the host leases a free slot per bot and binds that component explicitly). `IBotRuntimeService.runtimeApiVersion()` reports the companion's API version; hosts should treat a missing method as version 0. The runtime setup and bot-facing APIs are documented in [ISOLATED_PYTHON_RUNTIME.md](docs/ISOLATED_PYTHON_RUNTIME.md).
