@@ -11,6 +11,18 @@ val runtimeHasReleaseSigning = runtimeStoreFile != null &&
     !System.getenv("RELEASE_KEY_PASSWORD").isNullOrBlank()
 val botPythonVersion = providers.gradleProperty("botPythonVersion").get()
 val coroutinesAndroidVersion = providers.gradleProperty("coroutinesAndroidVersion").get()
+val runtimeVersionName = rootProject.file("VERSION").takeIf { it.exists() }
+    ?.readText()?.trim()?.ifBlank { null } ?: "0.0.0"
+val runtimeVersionCode = runtimeVersionName.split('.')
+    .map { part -> part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
+    .let { p -> p.getOrElse(0) { 0 } * 10_000 + p.getOrElse(1) { 0 } * 100 + p.getOrElse(2) { 0 } }
+    .coerceAtLeast(1)
+if (!runtimeHasReleaseSigning) {
+    logger.warn(
+        "bot-runtime: no RELEASE_* signing variables set; release builds are signed with the DEBUG key " +
+            "and can NOT be updated over, or paired with a host signed by, a real release key."
+    )
+}
 
 android {
     namespace = "com.infinity.dailygroupmessenger.botruntime"
@@ -19,6 +31,8 @@ android {
     defaultConfig {
         applicationId = "com.infinity.dailygroupmessenger.botruntime"
         minSdk = 26
+        versionCode = runtimeVersionCode
+        versionName = runtimeVersionName
         targetSdk = 35
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }

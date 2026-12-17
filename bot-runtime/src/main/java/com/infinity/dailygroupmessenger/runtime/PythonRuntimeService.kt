@@ -69,18 +69,24 @@ open class PythonRuntimeService : Service() {
                     val prepared = prepareWorkspace(botId, scriptSource, workspaceArchive)
                     workspace = prepared
                     ensurePythonStarted()
-                    Python.getInstance().getModule("bot_host").callAttr(
-                        "run_bot",
-                        botId,
-                        File(prepared, "script.py").absolutePath,
-                        envJson,
-                        prepared.absolutePath,
-                        File(prepared, "data").absolutePath,
-                        File(prepared, "extra").absolutePath,
-                        RuntimeLogSink(events),
-                        scriptSource,
-                        hostBridge
-                    )
+                    if (stopRequested.contains(botId)) {
+                        // Stop arrived while the workspace/interpreter was still being prepared:
+                        // honour it instead of starting the script.
+                        runCatching { events.onLog("INFO", "Stopped before the script started.") }
+                    } else {
+                        Python.getInstance().getModule("bot_host").callAttr(
+                            "run_bot",
+                            botId,
+                            File(prepared, "script.py").absolutePath,
+                            envJson,
+                            prepared.absolutePath,
+                            File(prepared, "data").absolutePath,
+                            File(prepared, "extra").absolutePath,
+                            RuntimeLogSink(events),
+                            scriptSource,
+                            hostBridge
+                        )
+                    }
                 } catch (t: Throwable) {
                     error = t.message ?: t.javaClass.simpleName
                     runCatching { events.onLog("ERROR", error.orEmpty().take(MAX_ERROR_CHARS)) }
@@ -94,12 +100,15 @@ open class PythonRuntimeService : Service() {
             }
         }
 
+        override fun runtimeApiVersion(): Int = RUNTIME_API_VERSION
+
         override fun stopBot(botId: String) {
             if (!runs.containsKey(botId)) return
             stopRequested += botId
             scope.launch {
-                repeat(STOP_SIGNAL_RETRIES) {
-                    if (!runs.containsKey(botId)) return@launch
+                // No fixed retry budget: keep signalling until Python has registered the run (cold
+                // start can take longer than any timeout) or the run is gone.
+                while (runs.containsKey(botId)) {
                     val signalled = runCatching {
                         Python.isStarted() && Python.getInstance().getModule("bot_host")
                             .callAttr("stop_bot", botId).toString() == "True"
@@ -150,8 +159,12 @@ open class PythonRuntimeService : Service() {
                 runCatching { Python.getInstance().getModule("bot_host").callAttr("stop_bot", botId) }
             }
         }
+        val pythonWasStarted = Python.isStarted()
         scope.cancel()
         super.onDestroy()
+        // A slot process hosts one CPython interpreter whose module cache, builtins and monkey
+        // patches survive a bot. Ending the process guarantees the next bot starts on a clean one.
+        if (pythonWasStarted) android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     private fun ensurePythonStarted() {
@@ -319,7 +332,7 @@ open class PythonRuntimeService : Service() {
         const val MAX_ARCHIVE_BYTES = 32L * 1024 * 1024
         const val ARCHIVE_TOO_LARGE_MESSAGE = "Bot workspace archive exceeds 32 MiB"
         const val MAX_ARCHIVE_ENTRIES = 4_096
-        const val STOP_SIGNAL_RETRIES = 50
+        const val RUNTIME_API_VERSION = 1
         const val STOP_SIGNAL_INTERVAL_MS = 100L
         const val THREAD_CONFIRM_MS = 7_000L
         const val THREAD_CONFIRM_POLL_MS = 100L

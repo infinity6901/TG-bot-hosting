@@ -24,17 +24,23 @@ jobs:
         run: chmod +x gradlew
       - name: Python tests
         run: python3 -m unittest discover -s bot-runtime/src/test/python
-      - name: Regenerate dependency verification metadata
-        # Dependency verification pins checksums per platform/variant. Some classifiers
-        # (e.g. platform-specific aapt2 jars) may be missing from the checked-in metadata
-        # depending on the CI runner architecture. Regenerate missing entries before the
-        # build so verification passes, then re-enable strict verification.
+      - name: Strict dependency verification
+        # Never rewrite checksums on the fly: regenerating them from whatever was downloaded makes
+        # verification meaningless. If this step fails, the next steps publish PROPOSED metadata as
+        # an artifact so a human can compare it with the official artifacts before committing it.
+        run: ./gradlew :bot-runtime:assembleDebug --stacktrace
+      - name: Propose verification metadata (only on failure)
+        if: failure()
         run: |
-          sed -i 's/<verify-metadata>true<\/verify-metadata>/<verify-metadata>false<\/verify-metadata>/' gradle/verification-metadata.xml
-          ./gradlew :bot-runtime:assembleDebug --write-verification-metadata sha256 --stacktrace
-          sed -i 's/<verify-metadata>false<\/verify-metadata>/<verify-metadata>true<\/verify-metadata>/' gradle/verification-metadata.xml
-          echo "=== verification metadata changes ==="
-          git diff --stat gradle/verification-metadata.xml || true
+          ./gradlew :bot-runtime:assembleDebug --write-verification-metadata sha256 --stacktrace || true
+          git diff gradle/verification-metadata.xml > proposed-verification-metadata.diff || true
+      - name: Upload proposed verification metadata
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: proposed-verification-metadata
+          path: proposed-verification-metadata.diff
+          if-no-files-found: ignore
       - name: Compile and assemble runtime APKs
         run: ./gradlew :bot-runtime-api:compileDebugAidl :bot-runtime-api:compileDebugJavaWithJavac :bot-runtime:assembleDebug :bot-runtime:assembleRelease --stacktrace
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

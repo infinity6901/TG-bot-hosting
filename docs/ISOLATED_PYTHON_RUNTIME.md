@@ -8,7 +8,7 @@ callback for logging, HTTP requests and Telegram Bot API calls.
 
 The companion package does not have `INTERNET`. Python scripts must use
 `bot_runtime.http_request(method, url, headers=None, body=None, timeout=15.0)` for HTTPS. Requests
-are sent by the scheduler app, limited to 512 KiB per request/response, use a timeout of at most 60
+are sent by the scheduler app, limited to 192 KiB per request/response (Binder transactions share a buffer of about 1 MiB and bodies cross it as base64 text), use a timeout of at most 60
 seconds, and do not follow redirects automatically. Raw sockets and direct `urllib`/`requests`
 networking in the companion will fail. To call Telegram use `bot_runtime.telegram(method, **params)`:
 the scheduler resolves the bot token, so it never enters the companion.
@@ -25,16 +25,20 @@ fault isolation: a crashing or hung bot does not affect the others. The processe
 app's UID, so a script can still read other bots' workspace files and `.env` values. Do not run
 mutually untrusted scripts together.
 
-`bot_runtime.write_data` tracks bytes written against a 32 MiB budget per bot. Plain `open()` bypasses
+When a bot finishes, its slot process is ended, so the next bot starts on a fresh interpreter and never sees module caches, monkey patches or globals left by the previous one. Like a normal Python program, a bot keeps running while it has non-daemon threads; daemon threads are stopped when the main script returns.
+
+`bot_runtime.write_data` checks a 32 MiB budget per bot against the bytes actually present in the data directory (rewriting one file does not accumulate). Plain `open()` bypasses
 that accounting, so it is not a hard quota; the workspace archive imported at start is separately
 capped at 32 MiB.
 
 ## Build and install
 
-Build both APKs:
+Build the companion APK in this repository and the scheduler (host) APK in the TG-Scheduler repository:
 
 ```powershell
-.\gradlew :app:assembleDebug :bot-runtime:assembleDebug
+.\gradlew :bot-runtime:assembleDebug      # this repository
+# in the TG-Scheduler checkout:
+.\gradlew :app:assembleDebug
 ```
 
 Install the runtime companion and the scheduler app with the same signing key:
